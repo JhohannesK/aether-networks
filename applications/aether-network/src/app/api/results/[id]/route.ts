@@ -65,7 +65,7 @@ export async function GET(
     ? {
         ...parsed,
         excerpt: humanExcerpt(parsed.excerpt, {
-          url: task!.url,
+          url: task!.url ?? undefined,
           reasons: parsed.reasons,
         }),
       }

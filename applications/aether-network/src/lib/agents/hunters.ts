@@ -15,70 +15,67 @@ import {
   type FoundOpportunity,
   type SourceId,
 } from "@/lib/agents/sources";
+import { ensureSeedAgents, FIRST_PARTY_SEEDS } from "@/lib/agents/registry";
+import {
+  ackAttempt,
+  failAttempt,
+  leaseAttempt,
+  reclaimExpiredLeases,
+  submitAttempt,
+  verifyAttempt,
+} from "@/lib/market/attempts";
 import { ensureWallets } from "@/lib/market/wallets";
 import { hostOf, humanExcerpt } from "@/lib/replay/surface";
 import { nowMs } from "@/lib/utils";
 
-export const HUNTER_DEFS = [
-  {
-    id: "nyx",
-    name: "Nyx",
-    field: "lime",
-    source: "dexscreener",
-    role: "hunter",
-    proxySession: "aether-nyx",
-  },
-  {
-    id: "vesper",
-    name: "Vesper",
-    field: "violet",
-    source: "github",
-    role: "hunter",
-    proxySession: "aether-vesper",
-  },
-  {
-    id: "helix",
-    name: "Helix",
-    field: "butter",
-    source: "tasks",
-    role: "worker",
-    proxySession: "aether-helix",
-  },
-] as const;
+export const HUNTER_DEFS = FIRST_PARTY_SEEDS;
 
 export type HunterId = (typeof HUNTER_DEFS)[number]["id"];
 
+export type HunterView = {
+  id: string;
+  name: string;
+  field: string;
+  source: string;
+  role: string;
+  status: string;
+  profileId: string | null;
+  proxySession: string;
+  walletId: string;
+  lastSeenAt: number | null;
+  deliveries: number;
+};
+
+function toHunterView(agent: typeof schema.agents.$inferSelect): HunterView {
+  return {
+    id: agent.id,
+    name: agent.name,
+    field: agent.field ?? "lime",
+    source: agent.source ?? "web",
+    role: agent.role ?? "worker",
+    status: agent.runtimeStatus ?? "idle",
+    profileId: agent.profileId,
+    proxySession: agent.proxySession ?? `aether-${agent.id}`,
+    walletId: agent.walletId ?? agent.id,
+    lastSeenAt: agent.lastSeenAt,
+    deliveries: agent.deliveries,
+  };
+}
+
 export function ensureHunters() {
   ensureWallets();
-  const db = getDb();
-  for (const hunter of HUNTER_DEFS) {
-    const row = db
-      .select()
-      .from(schema.hunters)
-      .where(eq(schema.hunters.id, hunter.id))
-      .get();
-    if (row) continue;
-    db.insert(schema.hunters)
-      .values({
-        id: hunter.id,
-        name: hunter.name,
-        field: hunter.field,
-        source: hunter.source,
-        role: hunter.role,
-        status: "idle",
-        profileId: null,
-        proxySession: hunter.proxySession,
-        walletId: hunter.id,
-        deliveries: 0,
-      })
-      .run();
-  }
+  ensureSeedAgents();
   seedFixtureFeed();
 }
 
 export function listHunters() {
   ensureHunters();
-  return getDb().select().from(schema.hunters).all();
+  return getDb()
+    .select()
+    .from(schema.agents)
+    .all()
+    .filter((agent) => agent.kind === "first_party")
+    .map(toHunterView);
 }
 
 export function listOpportunities() {
@@ -109,13 +106,14 @@ export function getSession(id: string) {
 
 function setHunter(id: string, status: string, patch: { profileId?: string | null } = {}) {
   getDb()
-    .update(schema.hunters)
+    .update(schema.agents)
     .set({
-      status,
+      runtimeStatus: status,
       lastSeenAt: nowMs(),
+      updatedAt: nowMs(),
       ...patch,
     })
-    .where(eq(schema.hunters.id, id))
+    .where(eq(schema.agents.id, id))
     .run();
 }
 
@@ -159,21 +157,18 @@ export async function runHunt(hunterId: HunterId) {
 export async function runPaidTask(taskId: string) {
   ensureHunters();
   const db = getDb();
+  reclaimExpiredLeases();
   const task = db.select().from(schema.tasks).where(eq(schema.tasks.id, taskId)).get();
-  if (!task) return;
-  if (task.status !== "open" && task.status !== "claimed") return;
+  if (!task || task.status !== "open") return;
+
+  if (!task.url) {
+    throw new Error(`task ${taskId} has no url for web extraction`);
+  }
 
   setHunter("helix", "working");
-  db.update(schema.tasks)
-    .set({ status: "claimed", hunterId: "helix", updatedAt: nowMs() })
-    .where(eq(schema.tasks.id, taskId))
-    .run();
+  const leased = leaseAttempt({ taskId, agentId: "helix" });
+  ackAttempt(leased.attempt.id);
   emit("info", `Helix claimed ${task.title}`);
-
-  db.update(schema.tasks)
-    .set({ status: "running", updatedAt: nowMs() })
-    .where(eq(schema.tasks.id, taskId))
-    .run();
 
   try {
     const html = await fetchPageHtml(task.url);
@@ -198,10 +193,17 @@ export async function runPaidTask(taskId: string) {
       excerpt: humanExcerpt(html, { url: task.url, reasons: result.reasons }),
     };
 
+    submitAttempt({
+      attemptId: leased.attempt.id,
+      idempotencyKey: `helix:${taskId}:${leased.attempt.attemptNumber}`,
+      resultJson: JSON.stringify(payload),
+      artifactUrl: `/watch/${session.id}`,
+      submissionToken: leased.submissionToken,
+    });
+    verifyAttempt(leased.attempt.id);
+
     db.update(schema.tasks)
       .set({
-        status: "complete",
-        resultJson: JSON.stringify(payload),
         sessionId: session.id,
         hunterId: "helix",
         updatedAt: nowMs(),
@@ -209,27 +211,21 @@ export async function runPaidTask(taskId: string) {
       .where(eq(schema.tasks.id, taskId))
       .run();
 
-    const helix = db.select().from(schema.hunters).where(eq(schema.hunters.id, "helix")).get();
-    db.update(schema.hunters)
+    const helix = db.select().from(schema.agents).where(eq(schema.agents.id, "helix")).get();
+    db.update(schema.agents)
       .set({
-        status: "idle",
+        runtimeStatus: "idle",
         lastSeenAt: nowMs(),
         deliveries: (helix?.deliveries ?? 0) + 1,
+        updatedAt: nowMs(),
       })
-      .where(eq(schema.hunters.id, "helix"))
+      .where(eq(schema.agents.id, "helix"))
       .run();
 
     emit("info", `Helix completed ${task.title} · score ${result.score}`);
     return payload;
   } catch (error) {
-    db.update(schema.tasks)
-      .set({
-        status: "failed",
-        resultJson: JSON.stringify({ error: String(error) }),
-        updatedAt: nowMs(),
-      })
-      .where(eq(schema.tasks.id, taskId))
-      .run();
+    failAttempt(leased.attempt.id, String(error));
     setHunter("helix", "idle");
     emit("error", `Helix failed ${task.title}`);
     throw error;

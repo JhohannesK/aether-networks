@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { emit } from "@/lib/events";
 import { runHunt, runPaidTask, ensureHunters } from "@/lib/agents/hunters";
+import { reclaimExpiredLeases } from "@/lib/market/attempts";
 import { getRail } from "@/lib/market/rails/registry";
 import { nowMs } from "@/lib/utils";
 
@@ -20,6 +21,7 @@ async function tick() {
   if (busy) return;
   busy = true;
   try {
+    reclaimExpiredLeases();
     await processJobs();
     await huntIfQuiet();
   } catch (error) {

@@ -12,10 +12,12 @@ export const config = {
   solariBaseUrl: read("SOLARI_BASE_URL", "https://api.getsolari.com"),
   masterSeed: read("AETHER_MASTER_SEED", "aether-local-dev-seed"),
   solanaRpcUrl: read("SOLANA_RPC_URL", "https://api.devnet.solana.com"),
-  dbPath: path.resolve(
-    process.cwd(),
-    read("AETHER_DB_PATH", "./data/aether.db"),
-  ),
+  get dbPath() {
+    return path.resolve(
+      process.cwd(),
+      read("AETHER_DB_PATH", "./data/aether.db"),
+    );
+  },
   proxyCountry: read("AETHER_PROXY_COUNTRY", "us"),
 };
 

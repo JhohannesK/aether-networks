@@ -10,16 +10,42 @@ import {
   getMint,
 } from "@solana/spl-token";
 import { eq } from "drizzle-orm";
+import { getAgent } from "@/lib/agents/registry";
 import { config, DEVNET_USDC_MINT, TAKE_RATE, isLiveSolari } from "@/lib/config";
-import { getDb, schema } from "@/lib/db";
+import { getDb, schema, withTransaction } from "@/lib/db";
 import { emit } from "@/lib/events";
+import { verifiedAttempt } from "@/lib/market/attempts";
+import { EscrowError, transitionEscrow } from "@/lib/market/escrow";
 import { getWallet, keypairFromWallet } from "@/lib/market/wallets";
 import { nowMs, round2 } from "@/lib/utils";
+
+export class SettlementError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SettlementError";
+  }
+}
 
 export function splitBounty(bountyUsdc: number) {
   const take = round2(bountyUsdc * TAKE_RATE);
   const payout = round2(bountyUsdc - take);
   return { payout, take, takeRate: TAKE_RATE };
+}
+
+function ledgerForTask(taskId: string) {
+  return getDb()
+    .select()
+    .from(schema.ledger)
+    .where(eq(schema.ledger.taskId, taskId))
+    .all();
+}
+
+function existingPayout(taskId: string) {
+  return ledgerForTask(taskId).find((row) => row.type === "payout") ?? null;
+}
+
+function existingRefund(taskId: string) {
+  return ledgerForTask(taskId).find((row) => row.type === "refund") ?? null;
 }
 
 export async function settleTask(taskId: string) {
@@ -29,88 +55,171 @@ export async function settleTask(taskId: string) {
     .from(schema.tasks)
     .where(eq(schema.tasks.id, taskId))
     .get();
-  if (!task) throw new Error(`task ${taskId} missing`);
-  if (task.status !== "complete") {
-    throw new Error(`task ${taskId} is ${task.status}, not complete`);
+  if (!task) throw new SettlementError(`task ${taskId} missing`);
+
+  const already = existingPayout(taskId);
+  if (already) {
+    return {
+      payout: already.amount,
+      take: ledgerForTask(taskId).find((row) => row.type === "take")?.amount ?? 0,
+      simulated: Boolean(already.simulated),
+      txSig: already.txSig,
+    };
   }
 
-  const already = db
-    .select()
-    .from(schema.ledger)
-    .where(eq(schema.ledger.taskId, taskId))
-    .all()
-    .find((row) => row.type === "payout");
-  if (already) return already;
+  if (task.escrowStatus === "refunded") {
+    throw new SettlementError(`task ${taskId} escrow already refunded`);
+  }
+  if (task.escrowStatus !== "locked" && task.escrowStatus !== "released") {
+    throw new SettlementError(
+      `task ${taskId} escrow is ${task.escrowStatus}, expected locked`,
+    );
+  }
+
+  const verified = verifiedAttempt(taskId);
+  if (!verified) {
+    throw new SettlementError(
+      `task ${taskId} has no verified attempt; refusing unverified settlement`,
+    );
+  }
+  if (task.status !== "complete") {
+    throw new SettlementError(`task ${taskId} is ${task.status}, not complete`);
+  }
 
   const { payout, take } = splitBounty(task.bountyUsdc);
   const treasury = getWallet("treasury");
   const network = getWallet("network");
-  const worker = getWallet(task.hunterId ?? "helix");
-  if (!treasury || !network || !worker) {
-    throw new Error("marketplace wallets are not seeded");
+  const agent = getAgent(verified.agentId);
+  const workerWallet = getWallet(verified.agentId);
+  const payoutAddress = workerWallet?.pubkey ?? agent?.payoutAddress ?? null;
+  if (!treasury || !network || !payoutAddress) {
+    throw new SettlementError("marketplace wallets are not seeded");
   }
+  const workerId = workerWallet?.id ?? verified.agentId;
 
+  const liveFunded = Boolean(task.isLiveFunded);
   const onchain = await tryUsdcTransfer({
     from: keypairFromWallet("treasury"),
-    to: worker.pubkey,
+    to: payoutAddress,
     amount: payout,
   });
 
-  const simulated = onchain.ok ? 0 : 1;
+  if (liveFunded && !onchain.ok) {
+    throw new SettlementError(
+      `live settlement failed for task ${taskId}: on-chain USDC transfer did not land; escrow remains locked`,
+    );
+  }
+
+  const simulated = liveFunded ? 0 : onchain.ok ? 0 : 1;
   const createdAt = nowMs();
 
-  db.insert(schema.ledger)
-    .values({
-      id: crypto.randomUUID(),
-      type: "payout",
-      amount: payout,
-      fromWallet: treasury.pubkey,
-      toWallet: worker.pubkey,
-      taskId,
-      simulated,
-      txSig: onchain.signature,
-      note: `90% bounty to ${worker.id}`,
-      createdAt,
-    })
-    .run();
+  try {
+    withTransaction(() => {
+      const current = db
+        .select()
+        .from(schema.tasks)
+        .where(eq(schema.tasks.id, taskId))
+        .get();
+      if (!current) throw new SettlementError(`task ${taskId} missing`);
+      if (current.escrowStatus === "refunded") {
+        throw new SettlementError(
+          `task ${taskId} escrow refunded before settlement committed`,
+        );
+      }
+      if (existingPayout(taskId)) return;
+      if (current.escrowStatus !== "locked") {
+        throw new SettlementError(
+          `task ${taskId} escrow is ${current.escrowStatus}, expected locked`,
+        );
+      }
+      if (!verifiedAttempt(taskId)) {
+        throw new SettlementError(
+          `task ${taskId} lost verified attempt before settlement committed`,
+        );
+      }
 
-  db.insert(schema.ledger)
-    .values({
-      id: crypto.randomUUID(),
-      type: "take",
-      amount: take,
-      fromWallet: treasury.pubkey,
-      toWallet: network.pubkey,
-      taskId,
-      simulated,
-      txSig: onchain.signature,
-      note: "10% network take-rate",
-      createdAt,
-    })
-    .run();
+      db.insert(schema.ledger)
+        .values({
+          id: crypto.randomUUID(),
+          type: "payout",
+          amount: payout,
+          fromWallet: treasury.pubkey,
+          toWallet: payoutAddress,
+          taskId,
+          simulated,
+          txSig: onchain.signature,
+          note: `90% bounty to ${workerId}`,
+          createdAt,
+        })
+        .run();
 
-  db.insert(schema.ledger)
-    .values({
-      id: crypto.randomUUID(),
-      type: "credit",
-      amount: take,
-      fromWallet: network.pubkey,
-      toWallet: network.pubkey,
-      taskId,
-      simulated: 1,
-      txSig: null,
-      note: "Solari credit top-up from take-rate",
-      createdAt,
-    })
-    .run();
+      db.insert(schema.ledger)
+        .values({
+          id: crypto.randomUUID(),
+          type: "take",
+          amount: take,
+          fromWallet: treasury.pubkey,
+          toWallet: network.pubkey,
+          taskId,
+          simulated,
+          txSig: onchain.signature,
+          note: "10% network take-rate",
+          createdAt,
+        })
+        .run();
 
-  db.update(schema.wallets)
-    .set({
-      solariCredits: network.solariCredits + take,
-      withdrawable: network.withdrawable + take,
-    })
-    .where(eq(schema.wallets.id, "network"))
-    .run();
+      db.insert(schema.ledger)
+        .values({
+          id: crypto.randomUUID(),
+          type: "credit",
+          amount: take,
+          fromWallet: network.pubkey,
+          toWallet: network.pubkey,
+          taskId,
+          simulated: 1,
+          txSig: null,
+          note: "Solari credit top-up from take-rate",
+          createdAt,
+        })
+        .run();
+
+      const networkNow = getWallet("network");
+      if (!networkNow) throw new SettlementError("network wallet missing");
+      db.update(schema.wallets)
+        .set({
+          solariCredits: networkNow.solariCredits + take,
+          withdrawable: networkNow.withdrawable + take,
+        })
+        .where(eq(schema.wallets.id, "network"))
+        .run();
+
+      transitionEscrow(taskId, "locked", "released");
+    });
+  } catch (error) {
+    if (existingPayout(taskId)) {
+      const payoutRow = existingPayout(taskId)!;
+      return {
+        payout: payoutRow.amount,
+        take:
+          ledgerForTask(taskId).find((row) => row.type === "take")?.amount ?? 0,
+        simulated: Boolean(payoutRow.simulated),
+        txSig: payoutRow.txSig,
+      };
+    }
+    if (isUniqueConstraint(error)) {
+      const payoutRow = existingPayout(taskId);
+      if (payoutRow) {
+        return {
+          payout: payoutRow.amount,
+          take:
+            ledgerForTask(taskId).find((row) => row.type === "take")?.amount ?? 0,
+          simulated: Boolean(payoutRow.simulated),
+          txSig: payoutRow.txSig,
+        };
+      }
+    }
+    throw error;
+  }
 
   emit(
     "info",
@@ -121,6 +230,98 @@ export async function settleTask(taskId: string) {
   );
 
   return { payout, take, simulated: Boolean(simulated), txSig: onchain.signature };
+}
+
+export function refundTask(taskId: string, reason = "escrow refund") {
+  const db = getDb();
+  const task = db
+    .select()
+    .from(schema.tasks)
+    .where(eq(schema.tasks.id, taskId))
+    .get();
+  if (!task) throw new SettlementError(`task ${taskId} missing`);
+
+  const already = existingRefund(taskId);
+  if (already || task.escrowStatus === "refunded") {
+    return already;
+  }
+  if (task.escrowStatus === "released" || existingPayout(taskId)) {
+    throw new SettlementError(
+      `task ${taskId} already settled; refund refused`,
+    );
+  }
+  if (task.escrowStatus !== "locked") {
+    throw new SettlementError(
+      `task ${taskId} escrow is ${task.escrowStatus}, expected locked`,
+    );
+  }
+  if (task.isLiveFunded) {
+    throw new SettlementError(
+      `live refund failed for task ${taskId}: on-chain USDC refund is required; escrow remains locked`,
+    );
+  }
+
+  const treasury = getWallet("treasury");
+  if (!treasury) throw new SettlementError("treasury wallet missing");
+
+  try {
+    withTransaction(() => {
+      const current = db
+        .select()
+        .from(schema.tasks)
+        .where(eq(schema.tasks.id, taskId))
+        .get();
+      if (!current) throw new SettlementError(`task ${taskId} missing`);
+      if (current.escrowStatus === "released" || existingPayout(taskId)) {
+        throw new SettlementError(
+          `task ${taskId} settled before refund committed`,
+        );
+      }
+      if (current.escrowStatus === "refunded" || existingRefund(taskId)) {
+        return;
+      }
+      if (current.escrowStatus !== "locked") {
+        throw new SettlementError(
+          `task ${taskId} escrow is ${current.escrowStatus}, expected locked`,
+        );
+      }
+
+      db.insert(schema.ledger)
+        .values({
+          id: crypto.randomUUID(),
+          type: "refund",
+          amount: current.bountyUsdc,
+          fromWallet: treasury.pubkey,
+          toWallet: current.posterWallet ?? treasury.pubkey,
+          taskId,
+          simulated: 1,
+          txSig: null,
+          note: reason,
+          createdAt: nowMs(),
+        })
+        .run();
+
+      transitionEscrow(taskId, "locked", "refunded");
+      db.update(schema.tasks)
+        .set({ status: "failed", updatedAt: nowMs() })
+        .where(eq(schema.tasks.id, taskId))
+        .run();
+    });
+  } catch (error) {
+    if (existingRefund(taskId)) return existingRefund(taskId);
+    throw error;
+  }
+
+  emit("info", `Refunded escrow for ${task.title}`, { taskId, reason });
+  return existingRefund(taskId);
+}
+
+function isUniqueConstraint(error: unknown) {
+  const message = String(error);
+  return (
+    message.includes("UNIQUE constraint failed") ||
+    message.includes("ledger_task_type_uidx")
+  );
 }
 
 async function tryUsdcTransfer(input: {
@@ -181,3 +382,5 @@ export function withdrawCredits(amount: number) {
   emit("info", `Withdrew ${take} surplus credits (Simulated)`);
   return take;
 }
+
+export { EscrowError };
