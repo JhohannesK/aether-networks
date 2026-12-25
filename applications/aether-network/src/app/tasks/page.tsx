@@ -56,11 +56,11 @@ export default function TasksPage() {
                       {task.status}
                     </p>
                     <h2 className="mt-2 text-3xl">{task.title}</h2>
-                    <p className="mt-2 text-sm text-muted break-all">{task.url}</p>
+                    <p className="mt-2 text-sm text-muted break-all">{task.url ?? task.taskType}</p>
                     {result?.excerpt ? (
                       <p className="mt-3 max-w-xl text-sm text-muted line-clamp-2">
                         {humanExcerpt(result.excerpt, {
-                          url: task.url,
+                          url: task.url ?? undefined,
                           reasons: result.reasons,
                         })}
                       </p>

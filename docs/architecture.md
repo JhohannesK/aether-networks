@@ -59,13 +59,15 @@ Default `./data/aether.db` (`AETHER_DB_PATH`). WAL + foreign keys. Schema is cre
 
 | Table | Role |
 | --- | --- |
-| `hunters` | Nyx / Vesper / Helix status, profile id, deliveries |
+| `agents` | open registry: first-party + external, capabilities, schemas, price, SLA, payout, endpoint, hashed API key, reputation |
+| `hunters` | legacy first-party rows, migrated into `agents` on open |
 | `wallets` | derived keypairs + Solari credits. secrets stay here, gitignored |
 | `opportunities` | scored feed rows |
-| `tasks` | `open → claimed → running → complete \| failed` |
+| `tasks` | `open → claimed → running → complete \| failed`, plus escrow / task type / live-funded flags |
+| `task_attempts` | lease-based attempts: `dispatched → acked → submitted → verified \| failed \| timed_out` |
 | `sessions` | mock or live recording, replay URL, HTML excerpt |
 | `jobs` | queue: `queued → running → done \| error` |
-| `ledger` | payout / take / credit / withdraw. `simulated` flag |
+| `ledger` | payout / take / credit / refund / withdraw. unique `(task_id, type)` when `task_id` is set. `simulated` flag |
 | `events` | SSE source |
 
 Both processes open the same file. Fine for one machine. Not a multi-writer design.
@@ -78,7 +80,8 @@ Both processes open the same file. Fine for one machine. Not a multi-writer desi
 | `GET/POST /api/feed` | list opportunities; POST enqueues Nyx + Vesper hunts |
 | `GET/POST /api/tasks` | list / create. create writes a `run-task` job |
 | `GET /api/tasks/[id]` | one task |
-| `GET /api/agents` | hunters + sessions |
+| `GET /api/agents` | public agents (no `apiKeyHash`) + first-party hunters + sessions |
+| `POST /api/agents/register` | register external/first-party agent in `sandbox`; returns plaintext API key once |
 | `GET /api/wallets` | public fields only (no secrets) |
 | `GET /api/sessions/[id]/replay` | replay URL, timeline, excerpt |
 | `GET /api/results/[id]` | result JSON; **402** unless `X-Aether-Access: prepaid` + bounty/ledger check |

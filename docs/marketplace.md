@@ -32,10 +32,10 @@ Change the seed before any real funds. Default seed is for local demo, not a vau
 
 `createTask` writes `status: "open"` and a `run-task` job. Fleet:
 
-1. Helix claims (`claimed`) then `running`
-2. Fetch / record the URL, score HTML once, write `resultJson` + `sessionId`
-3. `complete` (or `failed` with error JSON)
-4. `settleTask(taskId)` in the same job
+1. Helix leases a `task_attempts` row (`dispatched` → `acked`) then `running`
+2. Fetch / record the URL, score HTML once, submit + verify the attempt
+3. `complete` only after the attempt is `verified` (or `failed` with error JSON)
+4. `settleTask(taskId)` in the same job, gated on the verified attempt
 
 Statuses: `open | claimed | running | complete | failed`. Poster wallet is optional (Phantom / Solflare / treasury pubkey). Bounty default 10 USDC if the POST omits a positive amount.
 
@@ -51,7 +51,9 @@ On settle, three ledger rows:
 | `take` | 10% | treasury → network | same flag as payout |
 | `credit` | 10% | network → network | always Simulated — Solari balance is not an on-chain mint |
 
-Idempotent on `ledger.type === "payout"` for that `taskId`. Network wallet `solariCredits` and `withdrawable` increment by the take.
+Idempotent on unique `(task_id, type)` plus the existing payout lookup. Escrow moves `pending → locked → released | refunded` in the same DB transaction as the ledger writes. Network wallet `solariCredits` and `withdrawable` increment by the take.
+
+Live-funded tasks (`isLiveFunded = 1`) fail closed: a missed on-chain USDC transfer throws and leaves escrow `locked`. Simulated ledger rows are only written for mock / unfunded tasks.
 
 ## On-chain USDC
 
@@ -60,7 +62,7 @@ Idempotent on `ledger.type === "payout"` for that `taskId`. Network wallet `sola
 - Transfer: treasury ATA → worker ATA via `@solana/spl-token`
 - Skip chain (return `{ ok: false }`) when there is no live Solari **and** no `SOLANA_RPC_URL`, when the ATA is missing, when the balance is short, or when `sendTransaction` throws
 
-Unfunded treasury is the expected contest default. The dashboard still shows payout + credits; rows carry `simulated = 1` and `txSig = null`.
+Unfunded treasury is the expected contest default for mock tasks (`isLiveFunded = 0`). The dashboard still shows payout + credits; rows carry `simulated = 1` and `txSig = null`. Live-funded tasks never take that fallback.
 
 `tryUsdcTransfer` currently sends the **payout** only. The 10% take is booked in sqlite (and as credits). Do not claim two on-chain transfers if you only see one signature.
 
